@@ -343,6 +343,11 @@ def auto_blocks(page, gray, page_no):
                 not (it['kind'] == 'text' and group_not_label(it['text'])) and  # 題組說明「(20-21)」不是圖的標籤
                 not (it['i'] in sent and not inside(it['box'], fb)) and (
                 (isimg and it.get('src') == 'ocr' and inside(it['box'], fb, 4)) or  # 圖片裡辨識出的字
+                # 疊在圖片上的文字層（漫畫的對話框、圖裡的說明）：整個在圖片裡就是圖的字，不管多長（2026-12-05，
+                # 115 模擬考數學第 22 題：比較長的對話框被留在題目裡）。圖片蓋住大半頁的是掃描頁的底圖，不算
+                (isimg and it['kind'] == 'text' and inside(it['box'], fb, 4) and
+                 (fb[2] - fb[0]) * (fb[3] - fb[1]) < 0.5 * W * H and
+                 not QNUM.match(it['text']) and not OPTION.match(it['text'].strip())) or
                 (isimg and it['kind'] == 'text' and inside(it['box'], fb, 60) and label_line(it) and
                  len(it['text'].strip()) <= 10) or  # 圖片旁邊的座標軸、圖說（文字層）
                 (isimg and it['kind'] == 'text' and inside(it['box'], fb, 100) and len(it['text'].strip()) <= 3
@@ -1035,7 +1040,8 @@ def is_option_figure(pi, fig, opts):
 
 
 def _fig_labels(page, b):
-    """附圖框裡的字 → [(文字, cx, cy)]（算式轉成一般文字，16 字以上、圖說不放）。"""
+    """附圖框裡的字 → [(文字, cx, cy)]（算式轉成一般文字，16 字以上、圖說不放）；
+    同一個對話框、文字框的幾行併成一句（group_labels）。"""
     labels = []
     for i in b['items']:
         it = page['items'][i]
@@ -1045,9 +1051,52 @@ def _fig_labels(page, b):
         t = re.sub(r'^[（(](.*)[）)]$', r'\1', t)
         if not t or len(t) > 16 or CAPTION.match(t):
             continue
-        x0, y0, x1, y1 = it['box']
-        labels.append((t, (x0 + x1) / 2, (y0 + y1) / 2))
-    return labels
+        labels.append((t, list(it['box'])))
+    return [(t, (x0 + x1) / 2, (y0 + y1) / 2) for t, (x0, y0, x1, y1) in group_labels(labels)]
+
+
+def group_labels(labels):
+    """圖裡的字 [(文字, box)] → 照對話框、文字框併成一句一句 [(文字, box)]（同 vi-tools vtdoc-build.js groupLabels，2026-12-05）：
+    上一行有五個字以上、含國字，下一行也有國字、左邊對齊（差不到 0.6 個字高）、緊接在下面（空隙不到 0.6 個字高）、字一樣大 → 同一框。
+    表格、地圖的短標籤（「蘋果汁」「臺北市」）不到五個字，不會併。
+    順序：上下有重疊的框算同一排，由上往下一排一排，排內由左往右（漫畫並排的對話框照左到右念）。"""
+    if len(labels) < 2:
+        return labels
+    zh = re.compile(r'[\u3400-\u9fff]')
+    used, out = set(), []
+    order = sorted(range(len(labels)), key=lambda k: (labels[k][1][1], labels[k][1][0]))
+    for k in order:
+        if k in used:
+            continue
+        used.add(k)
+        text, box = labels[k][0], list(labels[k][1])
+        last = labels[k]
+        while True:
+            lt, lb = last
+            h = lb[3] - lb[1]
+            if not (zh.search(lt) and len(re.sub(r'\s', '', lt)) >= 5):
+                break
+            nx = next((j for j in order if j not in used and zh.search(labels[j][0]) and
+                       abs(labels[j][1][0] - lb[0]) < 0.6 * h and -0.3 * h < labels[j][1][1] - lb[3] < 0.6 * h and
+                       max(labels[j][1][3] - labels[j][1][1], h) < 1.3 * min(labels[j][1][3] - labels[j][1][1], h) and
+                       not re.match(r'^[(（][A-DＡ-Ｄ][)）]', labels[j][0])), None)
+            if nx is None:
+                break
+            used.add(nx)
+            t2, b2 = labels[nx]
+            text += (' ' if re.search(r'[A-Za-z0-9]$', text) and re.match(r'[A-Za-z0-9]', t2) else '') + t2
+            box = [min(box[0], b2[0]), box[1], max(box[2], b2[2]), b2[3]]
+            last = labels[nx]
+        out.append((text, box))
+    rows = []
+    for t, bx in out:
+        r = next((r for r in rows if bx[1] < r['hi'] and bx[3] > r['lo']), None)
+        if r:
+            r['items'].append((t, bx))
+            r['lo'], r['hi'] = min(r['lo'], bx[1]), max(r['hi'], bx[3])
+        else:
+            rows.append(dict(items=[(t, bx)], lo=bx[1], hi=bx[3]))
+    return [x for r in rows for x in sorted(r['items'], key=lambda x: x[1][0])]
 
 
 def tactile_figures(pages, blocks_by_page):
