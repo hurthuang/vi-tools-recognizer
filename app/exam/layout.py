@@ -736,22 +736,99 @@ def table_how(b):
     return h if h in TABLE_HOW else 'table'
 
 
-def _grid(rows):
-    """[(文字, 跨幾欄)] → 方格（合併儲存格的字填進它跨的每一格）。"""
+def _cells(rows):
+    """[(文字, 跨幾欄)] → 方格 [[(文字, 是不是左邊跨過來的)]]（合併儲存格的字填進它跨的每一格；標題套到每一欄，資料只寫一次）。"""
     w = max(sum(n for _, n in r) for r in rows)
-    return [sum(([c] * n for c, n in r), []) + [''] * (w - sum(n for _, n in r)) for r in rows]
+    out = []
+    for r in rows:
+        line = [(c, k > 0) for c, n in r for k in range(n)]
+        out.append(line + [('', False)] * (w - len(line)))
+    return out
+
+
+def _grid(rows):
+    return [[t for t, _ in r] for r in _cells(rows)]
+
+
+def _split(rows):
+    """整列只有一格、跨滿整列（表名、注意事項、資料來源）：抽出來自己一行 → (表格上方的, 表格的列, 其他的)。"""
+    w = max(sum(n for _, n in r) for r in rows)
+    before, body, after = [], [], []
+    for r in rows:
+        if w > 1 and len(r) == 1 and r[0][1] == w:
+            if r[0][0]:
+                (after if body else before).append(r[0][0])
+        else:
+            body.append(r)
+    return before, body, after
 
 
 def _num(c):
-    """數字（可以帶短單位：30元、185mm、25%）。"""
+    """數字（可以帶短單位：30元、185mm、25%）；只包一個數字的算式（\\(170\\)）也算。"""
+    c = re.sub(r'^\s*\\\(\s*|\s*\\\)\s*$', '', c)
     return bool(re.fullmatch(r'[\s$]*[-−－+]?\s*[\d.,，．]+\s*(?:[%％℃°]|[a-zA-Z]{1,3}|[一-鿿]{1,2})?[\s$]*', c))
 
 
+def _pure(c):
+    """只有數字（0、1、2）：當標題時跟值要隔開。"""
+    return bool(re.fullmatch(r'[-−－+]?[\d.,，．]+', c.strip()))
+
+
+def _short_label(c):
+    """短標籤：去掉算式指令後 12 個字以內、不是句子。"""
+    return len(re.sub(r'\\[()]|\\[a-zA-Z]+|\s', '', c)) <= 12 and not re.search(r'[。？?！!]', c)
+
+
+def _filled(a):
+    return [c for c in a if c.strip()]
+
+
+def _labels(cs):
+    return bool(cs) and all(not _num(c) for c in cs)
+
+
+def table_heads(rows):
+    """自動判斷 (第一列是標題, 第一欄是標題)。
+    第一列：大多不是數字；或內容大多是數字、第一欄是名稱（「人數(人)」）。第一列、第一欄都是數字（作答格 1 2 3…）不當標題。
+    第一欄：都不是數字，而且內容大多是數字，或是短標籤（只有兩欄的「名稱｜數值」、選項、日期）。"""
+    _, body_rows, _ = _split(rows)
+    g = _grid(body_rows) if body_rows else []
+    if len(g) < 2 or len(g[0]) < 2:
+        return False, False
+    body = _filled([c for r in g[1:] for c in r[1:]])
+    top = _filled(g[0][1:])
+    num_body = sum(_num(c) for c in body) >= 0.5 * max(1, len(body))
+
+    def col_of(start):
+        return _filled([r[0] for r in g[start:]])
+    hrow = sum(not _num(c) for c in top) >= 0.5 * max(1, len(top)) or (num_body and _labels(col_of(1)))
+    fc = col_of(1 if hrow else 0)
+    hcol = _labels(fc) and (num_body or (all(_short_label(c) for c in fc) and (len(g[0]) == 2 or hrow)))
+    return hrow, hcol
+
+
+def _join_bands(g):
+    """拆成好幾段的表（1～6 月一段、7～12 月一段，「月分」那列重複）接成一張寬表。"""
+    head = g[0][0][0]
+    starts = [i for i, r in enumerate(g) if r and r[0][0].strip() and r[0][0] == head]
+    if len(starts) < 2:
+        return g
+    bands = [g[a:b] for a, b in zip(starts, starts[1:] + [len(g)])]
+    if len({len(b) for b in bands}) != 1 or any([r[0][0] for r in b] != [r[0][0] for r in bands[0]] for b in bands):
+        return g
+    return [sum((b[i][1:] for b in bands[1:]), list(bands[0][i])) for i in range(len(bands[0]))]
+
+
 def _collapse_heads(g):
-    """兩層的標題列（「價格」底下分「中杯」「大杯」，左上角空白）合成一列：「價格 中杯」。"""
+    """兩層的標題列（「價格」跨兩欄、底下分「中杯」「大杯」，左上角空白）合成一列：「價格 中杯」。
+    第一列真的有跨欄的格子才合併（不然左上角空白的資料列會被吞掉）。"""
+    if not any(cont for _, cont in g[0]):
+        return g
     n = 1
-    while n < len(g) - 1 and not g[n][0].strip() and \
-            sum(_num(c) for c in g[n][1:] if c.strip()) < 0.5 * max(1, len([c for c in g[n][1:] if c.strip()])):
+    while n < len(g) - 1 and not g[n][0][0].strip():
+        f = _filled([t for t, _ in g[n][1:]])
+        if sum(_num(c) for c in f) >= 0.5 * max(1, len(f)):
+            break
         n += 1
     if n == 1:
         return g
@@ -759,79 +836,120 @@ def _collapse_heads(g):
     for j in range(len(g[0])):
         parts = []
         for r in g[:n]:
-            t = r[j].strip()
+            t = r[j][0].strip()
             if t and t not in parts:
                 parts.append(t)
-        head.append(' '.join(parts))
+        head.append((' '.join(parts), g[0][j][1]))
     return [head] + g[n:]
 
 
-def table_heads(rows):
-    """自動判斷 (第一列是標題, 第一欄是標題)：第一列幾乎都不是數字；第一欄不是數字、其他欄大多是數字。"""
-    g = _grid(rows)
-    if len(g) < 2 or len(g[0]) < 2:
-        return bool(g), False
-    body = [c for r in g[1:] for c in r[1:] if c.strip()]
-    first_col = [r[0] for r in g[1:] if r[0].strip()]
-    hrow = sum(not _num(c) for c in g[0][1:] if c.strip()) >= 0.5 * max(1, len([c for c in g[0][1:] if c.strip()])) \
-        or sum(_num(c) for c in body) >= 0.5 * max(1, len(body))
-    hcol = bool(first_col) and all(not _num(c) for c in first_col) and \
-        sum(_num(c) for c in body) >= 0.5 * max(1, len(body))
-    return hrow, hcol
-
-
-def _join_bands(g):
-    """拆成好幾段的表（1～6 月一段、7～12 月一段，「月分」那列重複）接成一張寬表。"""
-    head = g[0]
-    starts = [i for i, r in enumerate(g) if r and r[0].strip() and r[0] == head[0]]
-    if len(starts) < 2:
-        return g
-    bands = [g[a:b] for a, b in zip(starts, starts[1:] + [len(g)])]
-    if len({len(b) for b in bands}) != 1 or any([r[0] for r in b] != [r[0] for r in bands[0]] for b in bands):
-        return g
-    return [sum((b[i][1:] for b in bands[1:]), list(bands[0][i])) for i in range(len(bands[0]))]
-
-
 UNIT = re.compile(r'^(.*?\S)\s*[（(]\s*([^()（）\d]{1,6}?)\s*[)）]\s*$')  # 「月均溫（℃）」；「大杯(1000毫升)」不是單位
+BLANK = '（空白）'
+
+
+def _split_unit(h):
+    m = UNIT.match(h.strip())
+    return (m.group(1), m.group(2)) if m else (h.strip(), '')
+
+
+def _dots(s):
+    return bool(re.fullmatch(r'[…⋯.．]+', s.strip()))
+
+
+def _num_like(l):
+    """不帶中文的數字或算式（區間 \\(0 \\sim20\\)）：名稱前面要加軸名才看得懂（「1月」「第1週」本身看得懂）。"""
+    return bool(re.search(r'\d|\\\(', l)) and not _pure(l) and not re.search(r'[一-鿿]', re.sub(r'\\[a-zA-Z]+', '', l))
 
 
 def table_text(rows, axis, hrow=None, hcol=None):
-    """表格 → 文字敘述的幾行。axis：rows 一列一行（「月均溫：1月 -3.7℃，2月 …」）、cols 一欄一行（「1月：月均溫 -3.7℃，降水量 3mm」）。
-    標題裡的單位「月均溫（℃）」移到數字後面；合併儲存格的標題套到它跨的每一格；重複的標題列接成一張表。"""
+    """表格 → 文字敘述的幾行（規則跟 vi-tools html-table.js 的 toText 相同，改一邊要一起改）。
+    axis：rows 一列一行（「月均溫：1月 -3.7℃，2月 …」）、cols 一欄一行（「1月：月均溫 -3.7℃，降水量 3mm」）。
+    整列一格的表名、註記自己一行；標題裡的單位「月均溫（℃）」移到數字後面；重複的標題列接成一張表；
+    標題只有數字時「0球：2人」（左上角軸名「進球數(球)」的單位接在後面，以欄為軸時軸名放在行首）；
+    數字標題的表空著的標題、有標題的空格寫「（空白）」；資料裡跨欄的格子只寫一次，第一格跨欄當這一列的名稱。"""
     if not rows:
         return []
+    before, body_rows, after = _split(rows)
+    if not body_rows:
+        return before + after
     ah, ac = table_heads(rows)
     hrow = ah if hrow is None else hrow
     hcol = ac if hcol is None else hcol
-    g = _grid(rows)
+    g = _cells(body_rows)
     if hrow:
         g = _collapse_heads(_join_bands(g))
+    # 每格：(文字, 是跨過來的, 不寫)；資料裡跨欄延伸的格子不再寫一次（標題列照舊套到每一欄）
+    g = [[(t, cont, cont and (i > 0 or not hrow)) for t, cont in r] for i, r in enumerate(g)]
+    corner_name, corner_unit = _split_unit(g[0][0][0]) if hrow and hcol and g[0][0][0].strip() else ('', '')
     if axis == 'cols':  # 轉置：一欄變成一列，標題列、標題欄互換
         g = [list(c) for c in zip(*g)]
         hrow, hcol = hcol, hrow
-
-    def split_unit(h):
-        m = UNIT.match(h.strip())
-        return (m.group(1), m.group(2)) if m else (h.strip(), '')
-
-    heads = g[0] if hrow else [''] * len(g[0])
-    out = []
+    hs = [('' if skip else t.strip()) for t, _, skip in g[0]] if hrow else [''] * len(g[0])
+    pure_heads = any(_pure(h) for h in hs[1 if hcol else 0:])
+    pure_labels = hcol and any(_pure(r[0][0]) for r in (g[1:] if hrow else g))
+    ls = _filled([r[0][0] for r in (g[1:] if hrow else g)])
+    num_labels = hcol and corner_name and sum(_num_like(l) for l in ls) >= 0.5 * max(1, len(ls))
+    out = list(before)
     for r in (g[1:] if hrow else g):
-        label = r[0].strip() if hcol else ''
-        name, unit = split_unit(label)
-        parts = []
-        for j, c in enumerate(r):
-            if (hcol and j == 0) or not c.strip():
-                continue
-            hn, hu = split_unit(heads[j]) if heads[j].strip() else ('', '')
-            u = unit or hu
-            v = c.strip() + (u if u and _num(c) else '')
-            parts.append(f'{hn} {v}' if hn else v)
-        if not parts:
+        label, unit, start = '', '', 0
+        if hcol:
+            start = 1
+            l = '' if r[0][2] else r[0][0].strip()
+            if l and _pure(l) and corner_name:
+                label = f'{corner_name} {l}{corner_unit}'
+            elif not l and pure_labels and corner_name:
+                label = f'{corner_name} {BLANK}'
+            else:
+                label, unit = _split_unit(l)
+                if unit and not any(not skip and _num(t.strip()) for t, _, skip in r[1:]):  # 單位接不上：名稱保留原本的「身高（公分）」
+                    label, unit = l, ''
+                if l and num_labels and _num_like(l):  # 「分數 \(0 \sim20\)分」
+                    label, unit = f'{corner_name} {l}{corner_unit}', ''
+        elif len(r) > 1 and r[1][2] and r[0][0].strip():  # 第一格跨好幾欄：這一列的名稱
+            label, start = r[0][0].strip(), 1
+        vals = r[start:]
+        if not label and not any(not skip and t.strip() for t, _, skip in vals):
             continue
-        line = '，'.join(parts)
-        out.append(f'{name}：{line}' if name else line)
-    return out
+        if _dots(label) and all(skip or not t.strip() or _dots(t) for t, _, skip in vals):  # 「……」那一欄
+            out.append(label)
+            continue
+        parts = []
+        named = [False]  # 這一列第一個數字標題前面帶軸名：「總重：倒入杯數 2：210克，5：330克」
+
+        def axis_name():
+            if corner_name and not named[0] and not label.startswith(corner_name + ' '):
+                named[0] = True
+                return corner_name + ' '
+            return ''
+        for k, (t, _, skip) in enumerate(vals):
+            j = k + start
+            if skip or (hrow and g[0][j][1] and not t.strip()):
+                continue
+            v0, h = t.strip(), hs[j]
+            if not v0 and not h:
+                continue
+            hn, hu = _split_unit(h) if h else ('', '')
+            if h and _dots(h) and _dots(v0):
+                parts.append(v0)
+                continue
+            if h and _pure(h):  # 數字標題：0球：2人
+                parts.append(f'{axis_name()}{hn}{hu or corner_unit}：' + ((v0 + (unit if unit and _num(v0) else '')) if v0 else BLANK))
+                continue
+            u = unit or hu
+            v = (v0 + (u if u and _num(v0) else '')) if v0 else BLANK
+            if hn:
+                parts.append(f'{h if hu and not unit and not _num(v0) else hn} {v}')  # 單位接不上（值不是數字）：標題保留單位
+            else:
+                parts.append(f'{axis_name()}{BLANK}：{v}' if pure_heads else v)
+        if not parts:  # 有名稱、整列空著（要學生填的「得票率」）：還是寫出來；跨欄標題延伸出來的那一欄不再寫一次
+            if label and not (hcol and r[0][1]):
+                out.append(f'{label}：{BLANK}')
+            continue
+        line = parts[0]
+        for p in parts[1:]:  # 前一項是句子（全形。！？結尾）不再加「，」
+            line += (' ' if re.search(r'[。！？]$', line) else '，') + p
+        out.append(f'{label}：{line}' if label else line)
+    return out + after
 
 
 def table_lines(page, block):
