@@ -349,6 +349,9 @@ class Doc:
             # 題組打開、還沒到題目前又出現範圍句（文章最後的「請回答 15〜17 題：」）：是同一個題組的文章，不另開
             if k in heads and group_end is not None and not group_qs and not GROUP_WORD.search(t or ''):
                 heads = {h: e for h, e in heads.items() if h != k}
+            # 辨識成一般文字的大題標題「B. 閱讀題組(36題，每題2分，共72分)」：自成大題，不放進前一題
+            if kind == 'text' and t and SECTION_LIKE.match(t):
+                kind = 'section'
             if kind in ('title', 'section') or k in heads:
                 close_group()
             elif kind in ('q', 'drop') and group_end is not None and _qnum(info.get('num')) not in (None,) \
@@ -426,6 +429,7 @@ class Doc:
 # 題組說明：「閱讀下列敘述後，回答42～43題」「【題組一】」「(20-21)」「20-21為題組」「第 15～17 題」
 GROUP_RANGE = re.compile(r'(?:回答\s*第?\s*|第\s*|^\s*[(（]\s*(?:第\s*)?)([\d０-９]+)\s*(?:[～~〜至\-－—–]|到)\s*([\d０-９]+)\s*(?:題|為題組|[)）])')
 GROUP_WORD = re.compile(r'題組')
+SECTION_LIKE = re.compile(r'^\s*(?:[A-ZＡ-Ｚ]|[一二三四五六七八九十]{1,3})\s*[.．、]\s*\S.{0,30}(?:每題|共\s*[\d０-９]+\s*分)')
 GROUP_NOT = re.compile(r'單選|多選|非選|每題|配分')  # 大題說明「第 1～20 題為單選題，每題 3 分」不是題組
 
 
