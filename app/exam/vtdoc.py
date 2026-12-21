@@ -312,15 +312,25 @@ class Doc:
     def body(self, nodes):
         out = []
         in_q = False
+        group_end = None  # 在題組（section.vt-group）裡：題組最後一題的題號
+        group_qs = 0  # 題組裡已經有幾題
         page = 0
         k = 0
         main_kinds = ('title', 'section', 'q', 'qline', 'opt', 'optfig', 'text', 'drop')
+        heads = group_heads(nodes)
 
         def close_q():
             nonlocal in_q
             if in_q:
                 out.append('</section>')
                 in_q = False
+
+        def close_group():
+            nonlocal group_end
+            close_q()
+            if group_end is not None:
+                out.append('</section>')
+                group_end = None
 
         while k < len(nodes):
             t, tag, info = nodes[k]
@@ -336,6 +346,20 @@ class Doc:
                 k += 1
                 continue
             ba = self.blk_attr(b)
+            # 題組打開、還沒到題目前又出現範圍句（文章最後的「請回答 15〜17 題：」）：是同一個題組的文章，不另開
+            if k in heads and group_end is not None and not group_qs and not GROUP_WORD.search(t or ''):
+                heads = {h: e for h, e in heads.items() if h != k}
+            if kind in ('title', 'section') or k in heads:
+                close_group()
+            elif kind in ('q', 'drop') and group_end is not None and _qnum(info.get('num')) not in (None,) \
+                    and _qnum(info.get('num')) > group_end:
+                close_group()
+            if k in heads:  # 題組說明、文章不放進前一題；知道題號範圍就整個包成題組
+                end = heads[k]
+                if end is not None:
+                    out.append('<section class="vt-group">')
+                    group_end = end
+                    group_qs = 0
             if kind == 'title':
                 close_q()
                 out.append(f'<h1{ba}>{self.inline(t, pi, info.get("blk"))}</h1>')
@@ -355,6 +379,8 @@ class Doc:
                 else:
                     out.append(f'<section class="vt-q"{na}{ba}><h3{self.lang(t)}>{self.inline(t, pi, info.get("blk"))}</h3>')
                 in_q = True
+                if group_end is not None:
+                    group_qs += 1
             elif kind == 'opt':
                 m = OPT_LABEL.match(t)
                 la = ''
@@ -393,8 +419,54 @@ class Doc:
                 cls = ' class="vt-item"' if layout.SUBITEM.match(t) else ''
                 out.append(f'<p{cls}{self.lang(t)}{ba}>{self.inline(t, pi, info.get("blk"))}</p>')
             k += 1
-        close_q()
+        close_group()
         return '\n'.join(out) + '\n'
+
+
+# 題組說明：「閱讀下列敘述後，回答42～43題」「【題組一】」「(20-21)」「20-21為題組」「第 15～17 題」
+GROUP_RANGE = re.compile(r'(?:回答\s*第?\s*|第\s*|^\s*[(（]\s*(?:第\s*)?)([\d０-９]+)\s*(?:[～~〜至\-－—–]|到)\s*([\d０-９]+)\s*(?:題|為題組|[)）])')
+GROUP_WORD = re.compile(r'題組')
+GROUP_NOT = re.compile(r'單選|多選|非選|每題|配分')  # 大題說明「第 1～20 題為單選題，每題 3 分」不是題組
+
+
+def _plain(t):
+    """範圍寫成算式的「回答 \\(48 \\sim 50\\) 題」：拿掉 \\( \\)、\\sim 換成～"""
+    return re.sub(r'\\[()]', '', t).replace('\\sim', '～')
+
+
+def _qnum(s):
+    m = re.match(r'\s*[(（]?\s*([\d０-９]+)', s or '')
+    return int(m.group(1).translate(str.maketrans('０１２３４５６７８９', '0123456789'))) if m else None
+
+
+def group_heads(nodes):
+    """題組開頭的文字節點 → 題組最後一題的題號（沒寫範圍：None，只讓說明、文章不放進前一題）。
+    範圍可以寫在開頭那行，也可以在後面的文章裡（「【題組一】」…文章…「請回答 15〜17 題：」），找到第一題前為止。"""
+    out = {}
+    for k, (t, _, info) in enumerate(nodes):
+        if info['kind'] != 'text' or not t:
+            continue
+        t = _plain(t)
+        if not (GROUP_WORD.search(t) or GROUP_RANGE.search(t)) or GROUP_NOT.search(t):
+            continue
+        if out and k - 1 in out:  # 連著的題組說明行算同一個開頭
+            continue
+        end = None
+        for t2, _, i2 in nodes[k:]:
+            if i2['kind'] in ('q', 'drop', 'title', 'section'):
+                break
+            m = GROUP_RANGE.search(_plain(t2 or '')) if i2['kind'] == 'text' else None
+            if m:
+                a, z = (_qnum(x) for x in m.groups())
+                if a is not None and z is not None and z >= a:
+                    end = z
+                    # 範圍跟後面實際的題號對不上（原卷寫錯「回答 19～20 題」但題目是 49、50）：照題數算
+                    first = next((_qnum(i3.get('num')) for _, _, i3 in nodes[k:] if i3['kind'] in ('q', 'drop')), None)
+                    if first is not None and first != a:
+                        end = first + (z - a)
+                    break
+        out[k] = end
+    return out
 
 
 class TableParser(HTMLParser):
